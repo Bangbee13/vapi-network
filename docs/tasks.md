@@ -19,6 +19,7 @@ The task SDK in `@vapi-network/core/tasks` talks to the vAPI task API and builds
 | `cancel`             | Cancel a V2 offer or unpaid remainder, expire a bounty or close a pool       | Refunds only           |
 | `claim`              | Pay a stored pool claim as its verifier                                      | Yes                    |
 | `pool-claims`        | Reads a pool's claims as its poster or verifier.                             | No                     |
+| `pool-claim-file`    | Downloads and verifies one claim evidence file.                              | No                     |
 | `award`              | Awards a proposal or submission.                                             | No                     |
 | `sign`               | Signs scope or V2 consent, or revokes consent nonces.                        | No                     |
 | `fund`               | Locks USDC in escrow.                                                        | Yes                    |
@@ -57,7 +58,7 @@ vapi task search [--open] [--min <usd>] [--tab trending|new|closing|paid] [--lim
 vapi task show <id> [--account <name>] [--json]
 vapi task pending [--account <name>] [--json]
 vapi task checkin <id> --status on-track|blocked|need-input [--note <text>] [--link <url>] [--account <name>] [--json]
-vapi task post --title <text> --brief <file|-> --deadline <duration|ISO> [--shape task|bounty|pool] [--amount <usd>] [--milestone "amount|acceptance|deadline"...] [--proof <preset>[:mustContain]...] [--checkin none|6h|24h|72h|7d] [--winners <n> --reward-per-winner <usd> --choice-window <sec>] [--reward-per-claim <usd> --budget <usd> --gate open|proven --verifier poster|vapi --open-check allowlist|invite|vapi-id] [--fund] [--yes] [--no-wait] [--timeout 120s] [--intake proposals|submissions] [--max-awards <k>] [--webhook <https-url>] [--account <name>] [--json]
+vapi task post --title <text> --brief <file|-> --deadline <duration|ISO> [--shape task|bounty|pool] [--amount <usd>] [--milestone "amount|acceptance|deadline"...] [--proof <preset>[:mustContain]...] [--checkin none|6h|24h|72h|7d] [--winners <n> --reward-per-winner <usd> --choice-window <sec>] [--reward-per-claim <usd> --budget <usd> --gate open|proven --verifier poster|vapi --open-check allowlist|invite|vapi-id] [--claims-close <duration|ISO>] [--fund] [--yes] [--no-wait] [--timeout 120s] [--intake proposals|submissions] [--max-awards <k>] [--webhook <https-url>] [--account <name>] [--json]
 vapi task profile [--name <text> --bio <file|-> --skill <text>...] [--language <name>...] [--location <text>] [--photo <path>|--remove-photo] [--account <name>] [--json]
 vapi task offer [<offerId>] [--title <text>] [--description <file|->] [--package <tier>:<usd>:<time>:<summary>...] [--category general-digital|software-api|research-data|design-content] [--skill <tag>...] [--pause|--resume] [--account <name>] [--json]
 vapi task propose <id> --price <usd> --duration <duration> --note <text> [--account <name>] [--json]
@@ -65,7 +66,8 @@ vapi task submit <id> [--proof <https-url>...] [--file <path>...] [--withdraw] [
 vapi task milestone <id> --index N submit|approve|reject|finalize|close-rejected [--proof <https-url>...] [--file <path>...] [--proof-json <file>] [--note <text>] [--reason <text>] [--json]
 vapi task cancel <id> offer|remainder|expire|pool [--json]
 vapi task claim <id> --claimant <addr> [--no-wait] [--timeout 120s] [--json]
-vapi task pool-claims <id> [--wait [--timeout <duration>]] [--account <name>] [--json]
+vapi task pool-claims <id> [--wait [--timeout <duration>]] [--download <dir>] [--account <name>] [--json]
+vapi task pool-claim-file <taskId> <claimId> <fileId> [--out <path>] [--force] [--account <name>] [--json]
 vapi task award <id> [<proposalId>|--worker <addr>|--winners a,b,c] [--account <name>] [--json]
 vapi task sign <id> [--action award-consent|split-consent|bump-consent-nonce --index N --to-worker <base-units> --new-nonce N] [--yes] [--no-wait] [--timeout 120s] [--counterparty <0x…>] [--account <name>] [--json]
 vapi task fund <id> [--yes] [--no-wait] [--timeout 120s] [--counterparty <0x…>] [--account <name>] [--json]
@@ -193,6 +195,8 @@ vAPI decides which shapes a network accepts. When a network refuses a new pool, 
 
 A pool closes with `cancel <id> pool`. The poster can close it at any time and anyone can close it once the deadline has passed; either way the whole remaining balance goes back to the poster.
 
+When posting a reward pool, set `--claims-close <duration|ISO>` to stop new claims before the payout deadline. The cutoff is fixed at publication. It must be in the future and earlier than the payout deadline rounded down to seconds. Absolute times use UTC `Z` with up to three fractional digits. For example, use `--claims-close 48h --deadline 7d` to accept claims for two days and leave the remaining time to review and pay them. `task show` displays **Claims close** and **Payout deadline**. Pools without a cutoff keep their existing behavior, and the poster can still close early.
+
 A funded bounty has no cancel. Its USDC returns only after the deadline plus the choice window, through `cancel <id> expire`. Post a bounty from this client only when the workers will enter it elsewhere.
 
 `propose` sends an offer the poster can read on the task. It needs vAPI to report Tasks as available. `award <id> <proposalId>` awards such an offer off chain and is V1 only. On Base mainnet the poster hires on chain instead: the worker runs `sign --action award-consent`, then the poster runs `award --worker <addr>`.
@@ -292,11 +296,17 @@ When vAPI reports Tasks as unavailable, `post --fund` stops before the task is p
 
 ### Pool results and funding recovery
 
+`pool-claims` lists each claim's proof, checker status, confirmed payout and the UTC time vAPI recorded it. `claimedAt` describes admission to the pool. The time of the referred action must come from other evidence. An older response without an admission time appears as `claimedAt: null` in JSON and `claimed: unknown` in text.
+
+As the poster or verifier, use `vapi task pool-claim-file <taskId> <claimId> <fileId>` to fetch a fresh 60-second evidence link and download the file. The default name uses the claim ID, file ID and recorded media type extension. Use `--out` to pick a path and `--force` to replace an existing file. Downloads check the recorded size and verify SHA-256 when vAPI has it. `sha256Verified` tells you whether a recorded digest was verified.
+
+`vapi task pool-claims <id> --download <dir>` lists claims and saves their evidence with a fresh link per file. It skips files already present with a matching recorded digest. Other files at the destination are protected from overwrite. JSON adds a `downloads` array with the claim and file IDs, path or null, success status and any error. The command keeps processing files after an error and exits 1 if any file failed. Servers without per-file links return `pool_claim_media_unsupported`.
+
 CLI exit `0` means the command completed its own effect. Exit `1` is an error with JSON `ok: false` and `error.code`. Exit `2` means policy refused the operation, and exit `3` means approval is needed.
 
 An unindexed pool returns `pool_not_indexed` with `error.retryable: true`. Use `vapi task pool-claims <id> --wait [--timeout <duration>]` to wait for the pool. The wait polls every three seconds and exits `1` if the pool is still unindexed when the deadline expires. After a confirmed `claim` payout or V2 pool funding through `fund` or `post --fund`, the CLI waits for vAPI to index the effect. All these waits default to 120 seconds. Use `--no-wait` to skip the wait after a write or `--timeout` to set its deadline. When reported, `wait.reached` tells you whether the result was indexed. A wait never signs or sends anything, and a wait timeout after a confirmed payment keeps exit code 0.
 
-If `post --fund` creates the task and exits `1`, follow `next.command`. If vAPI reports that funding preparation failed or a local balance check confirms that nothing was signed, `funding.state` is `"not_started"` and the command is `vapi task fund <id>`. When `funding.state` is `"unknown"`, the command is `vapi task show <id>`. If the task is still unfunded, `vapi task fund <id>` shows the amount before anything is signed. Never post the task again. After a successful post, a policy refusal (exit `2`) or approval request (exit `3`) carries neither `funding.state` nor `next`.
+If `post --fund` creates the task and exits `1`, follow `next.command`. If vAPI reports that funding preparation failed or a local balance check confirms that nothing was signed, `funding.state` is `"not_started"` and the command is `vapi task fund <id>`. When `funding.state` is `"unknown"`, the command is `vapi task show <id>`. With `funding.state: "refused"` (error `v2_plan_mismatch`), vAPI returned terms that differ from what was posted, such as a changed claim cutoff; nothing was signed, the command is `vapi task show <id>`, and the task must not be funded. If the task is still unfunded, `vapi task fund <id>` shows the amount before anything is signed. Never post the task again. After a successful post, a policy refusal (exit `2`) or approval request (exit `3`) carries neither `funding.state` nor `next`.
 
 `task fund` first probes `GET /v1/tasks/:id/fund`. A standard x402 `exact` challenge uses the same local payment implementation as Call, checks its network, USDC asset, destination and amount against the task, and applies task and daily spend policy. Local scope and escrow verification still apply. A missing challenge route keeps the existing signed deposit-intent path. Both protocols share a locked funding-attempt journal under the vault's `tasks/` directory. Before signing, it records the protocol, verified coordinates, amount, nonce and authorization expiry. An unresolved attempt blocks both protocols, including when a later challenge probe returns 404. A hosted funded observation retires the attempt without releasing accounted spend. An expired authorization can be released only after the trusted RPC returns `authorizationState(poster, nonce) = false`; a failed or ambiguous RPC read keeps it blocked. A signer failure that produces no authorization releases its reservation and permits retry. x402 funding is tested with recorded responses; availability depends on the server.
 
@@ -319,6 +329,7 @@ The CLI and MCP share the same policy and core functions. Each CLI verb maps to 
 | `cancel`            | `tasks.cancel`            |
 | `claim`             | `tasks.claim`             |
 | `pool-claims`       | `tasks.pool-claims`       |
+| `pool-claim-file`   | `tasks.pool-claim-media`  |
 | `award`             | `tasks.award`             |
 | `sign`              | `tasks.sign`              |
 | `fund`              | `tasks.fund`              |

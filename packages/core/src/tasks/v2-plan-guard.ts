@@ -19,7 +19,7 @@ import { canonicalJson } from "./canonical-json.js";
 import { getTrustedTasksDurations } from "./trusted-deployments.js";
 import { DEFAULT_ACCEPTANCE_WINDOW_SECONDS } from "./scope-terms.js";
 import { freezeScopeTerms } from "./scope-terms.js";
-import { declaredTermsFields } from "./v2.js";
+import { declaredTaskTermsSchema, declaredTermsFields } from "./v2.js";
 import { TaskOperationError } from "./operation-support.js";
 import {
   escrowFactoryV2Abi,
@@ -226,7 +226,7 @@ export function acceptedV2TermsHash(
   reviewWindow: bigint,
 ) {
   const order = view.workOrder;
-  const terms = z.object(declaredTermsFields).parse(order.terms);
+  const terms = declaredTaskTermsSchema.parse(order.terms);
   const market = z
     .object({ budget: z.object({ network: z.string(), amountBaseUnits: z.string() }) })
     .parse(order.market);
@@ -514,7 +514,14 @@ export async function verifyV2Target(
   knownTarget?: Address,
   /** The funding is already mined, so no deadline can make it unsafe to sign: nothing is signed. */
   fundingMined = false,
+  expectedClaimsCloseAt?: string | null,
 ): Promise<VerifiedV2Target> {
+  const order = view.workOrder;
+  if (
+    expectedClaimsCloseAt !== undefined &&
+    (order.terms?.claimsCloseAt ?? null) !== expectedClaimsCloseAt
+  )
+    return v2GuardFailure("The order's claim cutoff differs from the posted cutoff.");
   const operation = taskV2OperationResponseSchema.safeParse(current);
   const intent = taskV2IntentSchema.safeParse(current);
   // The API returns no plan once a step is submitted or confirmed, and while a recovery scan
@@ -544,7 +551,6 @@ export async function verifyV2Target(
   const rpc = options.rpcFor(chainId);
   if ((await rpc.getChainId()) !== chainId)
     return v2GuardFailure("The RPC chain differs from the locally pinned V2 chain.");
-  const order = view.workOrder;
   const pool = order.terms?.shape === "pool";
   const bounty = order.terms?.shape === "bounty";
   const factory = pool ? pin.bountyPoolFactoryV1 : pin.escrowFactoryV2;

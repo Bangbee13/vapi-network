@@ -29,6 +29,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
+import {
+  poolPostFunding,
+  postedCutoffCases,
+} from "../../../core/src/tasks/fixtures/pool-post-funding.js";
 import { createVapiServer, type VapiServerOptions } from "../server.js";
 import { WalletSession } from "../wallet-session.js";
 
@@ -252,12 +256,13 @@ describe("public task questions tools", () => {
     });
   });
 
-  it("reads pool claims for the poster", async () => {
+  it.each([NOW, undefined])("reads pool claims with admission time %s", async (claimedAt) => {
     const claims = {
       workOrderId: ID,
       claims: [
         {
           claimId: "33333333-3333-4333-8333-333333333333",
+          ...(claimedAt ? { claimedAt } : {}),
           claimant: "0x2222222222222222222222222222222222222222",
           proof: [{ preset: "text", value: "phantom_alice" }],
           checker: { status: "queued" },
@@ -270,7 +275,97 @@ describe("public task questions tools", () => {
     const { server } = await watchServer({ now: () => new Date(NOW) }, fetch);
     const result = await server.callTool({ name: "tasks.pool-claims", arguments: { id: ID } });
     expect(result.isError).not.toBe(true);
-    expect(result.structuredContent).toEqual(claims);
+    expect(result.structuredContent).toEqual({
+      ...claims,
+      claims: claims.claims.map((claim) => ({ ...claim, claimedAt: claimedAt ?? null })),
+    });
+  });
+
+  it("reads a fresh pool claim media link without downloading or signing", async () => {
+    const fileId = "55555555-5555-4555-8555-555555555555";
+    const input = { workOrderId: ID, claimId: ESCROW, fileId };
+    const media = {
+      ...input,
+      downloadUrl: "https://storage.example/private",
+      expiresInSeconds: 60,
+      mimeType: "image/png",
+      sizeBytes: 123,
+      sha256: null,
+    };
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(media));
+    const { server } = await watchServer({ now: () => new Date(NOW) }, fetch);
+    const result = await server.callTool({ name: "tasks.pool-claim-media", arguments: input });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toEqual(media);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(String(fetch.mock.calls[0]![0])).toBe(
+      `${API_BASE}/v1/work-orders/${ID}/pool/claims/${ESCROW}/media/${fileId}`,
+    );
+    expect(fetch.mock.calls[0]![1]?.method).toBe("GET");
+  });
+
+  it("refuses an HTTP pool claim media link", async () => {
+    const fileId = "55555555-5555-4555-8555-555555555555";
+    const input = { workOrderId: ID, claimId: ESCROW, fileId };
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({
+        ...input,
+        downloadUrl: "http://storage.example/private",
+        expiresInSeconds: 60,
+        mimeType: "image/png",
+        sizeBytes: 123,
+        sha256: null,
+      }),
+    );
+    const { server } = await watchServer({ now: () => new Date(NOW) }, fetch);
+    const result = await server.callTool({ name: "tasks.pool-claim-media", arguments: input });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({
+      code: "pool_claim_media_insecure",
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["2026-10-09T12:00:00Z", "pool", true],
+    ["24h", "pool", true],
+    ["2026-10-09T12:00:00.1234Z", "pool", false],
+    [NOW, "pool", false],
+    ["48h", "pool", false],
+    ["24h", "task", false],
+  ] as const)("validates the post cutoff %s for %s", async (claimsCloseAt, shape, valid) => {
+    const client = {
+      deployment: vi.fn(async () => ({ configured: true, network: "eip155:8453", feeBp: 0 })),
+      createOrder: vi.fn(async () => ({ workOrder: { id: ID } })),
+    } as unknown as TasksClient;
+    const { server } = await watchServer({
+      client,
+      now: () => new Date(NOW),
+      randomUUID: () => ID,
+    });
+    const result = await server.callTool({
+      name: "tasks.post",
+      arguments: {
+        title: "Record a proof",
+        brief: "Submit working proof.",
+        deadline: "48h",
+        shape,
+        ...(shape === "pool" ? { budget: "100", rewardPerClaim: "1" } : { amountUsd: "100" }),
+        claimsCloseAt,
+      },
+    });
+    if (valid) {
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(client.createOrder).toHaveBeenCalledWith(
+        expect.objectContaining({ claimsCloseAt: "2026-10-09T12:00:00.000Z" }),
+        { idempotencyKey: ID },
+      );
+    } else {
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0]!.text)).toMatchObject({ code: "claims_close_invalid" });
+      expect(client.createOrder).not.toHaveBeenCalled();
+      expect(client.deployment).not.toHaveBeenCalled();
+    }
   });
 
   it("surfaces pending answers for the poster", async () => {
@@ -1635,7 +1730,9 @@ describe("task MCP tools", () => {
       );
       const tools = allTools.filter(({ name }) => name.startsWith("tasks."));
       expect(tools.map(({ name }) => name)).toEqual(
-        TASKS_CLIENT_VERBS.map((verb) => `tasks.${verb}`),
+        TASKS_CLIENT_VERBS.map(
+          (verb) => `tasks.${verb === "pool-claim-file" ? "pool-claim-media" : verb}`,
+        ),
       );
 
       for (const tool of tools) {
@@ -1731,7 +1828,9 @@ describe("task MCP tools", () => {
         ).not.toHaveProperty("wait");
       }
 
-      const idVerbs = TASKS_CLIENT_VERBS.filter((verb) => verb !== "search" && verb !== "post");
+      const idVerbs = TASKS_CLIENT_VERBS.filter(
+        (verb) => verb !== "search" && verb !== "post" && verb !== "pool-claim-file",
+      );
       for (const verb of idVerbs) {
         const result = await server.callTool({
           name: `tasks.${verb}`,
@@ -3095,6 +3194,63 @@ describe("pool result contract", () => {
       }),
     };
   }
+
+  it.each(postedCutoffCases)(
+    "verifies a %s posted cutoff before funding",
+    async (scenario, requested, returned) => {
+      const time = clock();
+      const funding = poolPostFunding(privateKeyToAccount(PRIVATE_KEY), ID, returned);
+      const executeV2 = vi.fn<NonNullable<TasksChain["executeV2"]>>();
+      const { server, home } = await watchServer({
+        ...time,
+        client: funding.client as unknown as TasksClient,
+        chain: { ...missingTasksChain, executeV2 },
+        rpcFor: funding.rpcFor,
+        randomUUID: () => ESCROW,
+      });
+      executeV2.mockImplementation(funding.executor(home, time.now));
+      const result = await server.callTool({
+        name: "tasks.post",
+        arguments: {
+          title: "Record a proof",
+          brief: "Submit a working proof.",
+          deadline: "48h",
+          shape: "pool",
+          rewardPerClaim: "0.10",
+          budget: "0.50",
+          gate: "open",
+          verifier: "poster",
+          openCheck: "vapi-id",
+          fund: true,
+          ...(requested === undefined ? {} : { claimsCloseAt: requested }),
+        },
+      });
+      expect(funding.client.post.mock.calls[0]?.[0]).toMatchObject(
+        requested === undefined ? { shape: "pool" } : { claimsCloseAt: "2026-10-09T12:00:00.000Z" },
+      );
+      if (requested === undefined)
+        expect(funding.client.post.mock.calls[0]?.[0]).not.toHaveProperty("claimsCloseAt");
+      if (scenario === "matching") {
+        expect(result.isError, JSON.stringify(result)).toBeUndefined();
+        expect(result.structuredContent).toMatchObject({
+          ok: true,
+          operation: { step: "v2-fund", state: "confirmed" },
+        });
+        expect(funding.sign).toHaveBeenCalledOnce();
+        expect(funding.send).toHaveBeenCalledOnce();
+      } else {
+        expect(result.isError, JSON.stringify(result)).toBe(true);
+        expect(JSON.parse(result.content[0]!.text)).toMatchObject({
+          code: "v2_plan_mismatch",
+          funding: { state: "refused" },
+          next: { command: expect.stringMatching(/^vapi task show /u) },
+        });
+        expect(funding.sign).not.toHaveBeenCalled();
+        expect(funding.send).not.toHaveBeenCalled();
+      }
+      expect(funding.signTyped).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([undefined, 0])(
     "returns a retryable pool conflict without waiting when waitSeconds is %s",
