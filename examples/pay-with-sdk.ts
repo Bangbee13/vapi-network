@@ -4,8 +4,8 @@
  *
  * Run it with `pnpm example:pay -- weather`. It uses the wallet `vapi init`
  * created: `VAPI_WALLET` or the machine default, unless you pass a name as the
- * second argument. The passphrase comes from `VAPI_KEYSTORE_PASSWORD`, then
- * from the OS secret store `vapi unlock` writes to, then from a prompt.
+ * second argument. The passphrase comes from `VAPI_VAULT_PASSWORD`, then
+ * from the OS secret store `vapi vault unlock` writes to, then from a prompt.
  */
 import { randomUUID } from "node:crypto";
 
