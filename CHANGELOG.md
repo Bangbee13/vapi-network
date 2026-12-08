@@ -15,6 +15,7 @@ sentence under it is the summary shown on the
 ### Fixed
 
 - `vapi status` now shows the status screen. Before, the command the ceiling-sweep errors name failed with `Unknown command "status"`; only a bare `vapi` showed status.
+- The README quickstart now gives a setup command you can paste into Bash or Zsh.
 
 ## 0.18.0 - 2026-12-04
 
